@@ -23,7 +23,7 @@
 
 use crate::{
     Block, Card, Entry, Error, Result, SaveIcon, CONTAINER_LEN, CONTAINER_MAGIC, DATA_BLOCKS,
-    FLAG_COMPRESSED, FRAMES_PER_BLOCK, FRAME_SIZE, MAX_NAME_LEN,
+    FLAG_CODEC_V2, FLAG_COMPRESSED, FRAMES_PER_BLOCK, FRAME_SIZE, MAX_NAME_LEN,
 };
 
 /// The directory-entry layout, shared with any program that reads a card's directory itself (the
@@ -761,7 +761,7 @@ impl<B: Block> Card<B> {
     /// `title` is the human-readable label shown by the card manager (<= 32
     /// ASCII).
     pub fn write(&mut self, name: &str, title: &str, data: &[u8]) -> Result<()> {
-        self.write_inner(name, title, data, false, data.len() as u32, None)
+        self.write_inner(name, title, data, 0, data.len() as u32, None)
     }
 
     /// Write an uncompressed save with a caller-supplied native 16×16 icon.
@@ -772,7 +772,7 @@ impl<B: Block> Card<B> {
         data: &[u8],
         icon: &SaveIcon,
     ) -> Result<()> {
-        self.write_inner(name, title, data, false, data.len() as u32, Some(icon))
+        self.write_inner(name, title, data, 0, data.len() as u32, Some(icon))
     }
 
     /// Replace an existing save in place, reusing its blocks. Unlike [`Card::write`],
@@ -783,7 +783,7 @@ impl<B: Block> Card<B> {
     /// The trade is safety: a card pulled or power loss mid-write can corrupt the save
     /// (or the card) instead of leaving the previous copy readable.
     pub fn write_in_place(&mut self, name: &str, title: &str, data: &[u8]) -> Result<()> {
-        self.write_in_place_inner(name, title, data, false, data.len() as u32, None)
+        self.write_in_place_inner(name, title, data, 0, data.len() as u32, None)
     }
 
     /// Write a save, compressing the payload with LZSS when it helps. `scratch`
@@ -799,9 +799,9 @@ impl<B: Block> Card<B> {
     ) -> Result<()> {
         match crate::compress::compress(data, scratch) {
             Some(clen) if clen < data.len() => {
-                self.write_inner(name, title, &scratch[..clen], true, data.len() as u32, None)
+                self.write_inner(name, title, &scratch[..clen], FLAG_COMPRESSED, data.len() as u32, None)
             }
-            _ => self.write_inner(name, title, data, false, data.len() as u32, None),
+            _ => self.write_inner(name, title, data, 0, data.len() as u32, None),
         }
     }
 
@@ -825,9 +825,9 @@ impl<B: Block> Card<B> {
     ) -> Result<()> {
         match crate::compress::compress_with(data, scratch, tables) {
             Some(clen) if clen < data.len() => {
-                self.write_inner(name, title, &scratch[..clen], true, data.len() as u32, None)
+                self.write_inner(name, title, &scratch[..clen], FLAG_COMPRESSED, data.len() as u32, None)
             }
-            _ => self.write_inner(name, title, data, false, data.len() as u32, None),
+            _ => self.write_inner(name, title, data, 0, data.len() as u32, None),
         }
     }
 
@@ -846,9 +846,9 @@ impl<B: Block> Card<B> {
     ) -> Result<()> {
         match crate::compress::compress(data, scratch) {
             Some(clen) if clen < data.len() => {
-                self.write_in_place_inner(name, title, &scratch[..clen], true, data.len() as u32, None)
+                self.write_in_place_inner(name, title, &scratch[..clen], FLAG_COMPRESSED, data.len() as u32, None)
             }
-            _ => self.write_in_place_inner(name, title, data, false, data.len() as u32, None),
+            _ => self.write_in_place_inner(name, title, data, 0, data.len() as u32, None),
         }
     }
 
@@ -864,10 +864,34 @@ impl<B: Block> Card<B> {
     ) -> Result<()> {
         match crate::compress::compress_with(data, scratch, tables) {
             Some(clen) if clen < data.len() => {
-                self.write_in_place_inner(name, title, &scratch[..clen], true, data.len() as u32, None)
+                self.write_in_place_inner(name, title, &scratch[..clen], FLAG_COMPRESSED, data.len() as u32, None)
             }
-            _ => self.write_in_place_inner(name, title, data, false, data.len() as u32, None),
+            _ => self.write_in_place_inner(name, title, data, 0, data.len() as u32, None),
         }
+    }
+
+    /// Write a payload with a codec the caller ran itself.
+    ///
+    /// `data` is the payload and `stored` a candidate stream produced from it
+    /// by `codec`. When the stream is not strictly smaller, or is empty, the
+    /// payload is written verbatim, so compression can never cost a block.
+    #[cfg(feature = "compress")]
+    pub fn write_packed_in_place(
+        &mut self,
+        name: &str,
+        title: &str,
+        data: &[u8],
+        stored: &[u8],
+        codec: crate::Codec,
+    ) -> Result<()> {
+        if stored.is_empty() || stored.len() >= data.len() {
+            return self.write_in_place_inner(name, title, data, 0, data.len() as u32, None);
+        }
+        let flags = match codec {
+            crate::Codec::V2 => FLAG_COMPRESSED | FLAG_CODEC_V2,
+            crate::Codec::V1 => FLAG_COMPRESSED,
+        };
+        self.write_in_place_inner(name, title, stored, flags, data.len() as u32, None)
     }
 
     fn write_inner(
@@ -875,7 +899,7 @@ impl<B: Block> Card<B> {
         name: &str,
         title: &str,
         stored: &[u8],
-        compressed: bool,
+        flags: u8,
         raw_len: u32,
         icon: Option<&SaveIcon>,
     ) -> Result<()> {
@@ -910,7 +934,7 @@ impl<B: Block> Card<B> {
         if got < need {
             return Err(Error::NoSpace);
         }
-        self.write_chain(name, title, &alloc[..need], stored, compressed, raw_len, icon)?;
+        self.write_chain(name, title, &alloc[..need], stored, flags, raw_len, icon)?;
 
         // The new save is whole. Release the old one, first entry first so it
         // disappears in one frame write.
@@ -923,7 +947,7 @@ impl<B: Block> Card<B> {
         name: &str,
         title: &str,
         stored: &[u8],
-        compressed: bool,
+        flags: u8,
         raw_len: u32,
         icon: Option<&SaveIcon>,
     ) -> Result<()> {
@@ -964,7 +988,7 @@ impl<B: Block> Card<B> {
             return Err(Error::NoSpace);
         }
 
-        self.write_chain(name, title, &alloc[..need], stored, compressed, raw_len, icon)?;
+        self.write_chain(name, title, &alloc[..need], stored, flags, raw_len, icon)?;
 
         let mut used = 0u16;
         for &idx in &alloc[..need] {
@@ -982,7 +1006,7 @@ impl<B: Block> Card<B> {
         title: &str,
         alloc: &[u8],
         stored: &[u8],
-        compressed: bool,
+        flags: u8,
         raw_len: u32,
         icon: Option<&SaveIcon>,
     ) -> Result<()> {
@@ -998,7 +1022,7 @@ impl<B: Block> Card<B> {
         // Container header + payload across the chain.
         let mut hdr = [0u8; CONTAINER_LEN];
         hdr[0..4].copy_from_slice(&CONTAINER_MAGIC);
-        hdr[4] = if compressed { FLAG_COMPRESSED } else { 0 };
+        hdr[4] = flags;
         write_u32(&mut hdr[8..], raw_len);
         write_u32(&mut hdr[12..], stored.len() as u32);
 
@@ -1149,30 +1173,33 @@ impl<B: Block> Card<B> {
             return Ok(stored_len);
         }
 
-        // Compressed: stream the compressed bytes straight into the LZSS decoder,
-        // which uses `buf` itself as the history window (no scratch needed).
+        // Compressed: stream the stored bytes straight into the decoder, which
+        // uses `buf` itself as the history window (no scratch needed). v1 has
+        // no magic, so the container flag chooses the codec.
         #[cfg(feature = "compress")]
         {
             let mut remaining = stored_len;
             // A transport error ends the input the way a short stream does, so
             // keep it: a card pulled mid-load is not a codec fault.
             let mut transport_error = None;
-            let produced = crate::compress::decompress_from(
-                || {
-                    if remaining == 0 {
-                        return None;
+            let mut next_byte = || {
+                if remaining == 0 {
+                    return None;
+                }
+                remaining -= 1;
+                match cur.next_byte(&mut self.dev) {
+                    Ok(byte) => Some(byte),
+                    Err(e) => {
+                        transport_error = Some(e);
+                        None
                     }
-                    remaining -= 1;
-                    match cur.next_byte(&mut self.dev) {
-                        Ok(byte) => Some(byte),
-                        Err(e) => {
-                            transport_error = Some(e);
-                            None
-                        }
-                    }
-                },
-                &mut buf[..raw_len],
-            );
+                }
+            };
+            let produced = if flags & FLAG_CODEC_V2 != 0 {
+                crate::v2::decompress_from(&mut next_byte, &mut buf[..raw_len])
+            } else {
+                crate::compress::decompress_from(&mut next_byte, &mut buf[..raw_len])
+            };
             if let Some(e) = transport_error {
                 return Err(e);
             }

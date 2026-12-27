@@ -66,9 +66,23 @@ mod tests;
 #[cfg(feature = "compress")]
 pub mod compress;
 
+/// The v2 payload codec the game writes. Public so the game can decode a
+/// stream it holds in RAM (a demo, a memory stick) without a card read.
+#[cfg(feature = "compress")]
+pub mod v2;
+
 #[cfg(feature = "hw")]
 #[doc(alias = "SIO0")]
 pub mod hardware;
+
+/// Payload codec for a write whose bytes the caller already compressed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Codec {
+    /// The SDK's original LZSS format (`compress`/`compress_with` output).
+    V1,
+    /// The game's v2 stream (see [`v2`]); the caller supplies the encoder.
+    V2,
+}
 
 pub use job::{queue_frames, CardJob, Staged, Step, DIR_FRAMES, FORMAT_FRAMES, SETTLE_VBLANKS};
 pub use ram::RamCard;
@@ -256,7 +270,7 @@ impl<B: Block> Card<B> {
 ///
 /// ```text
 /// 0  "PMC1"          magic
-/// 4  flags (u8)      bit0 = payload is LZSS-compressed
+/// 4  flags (u8)      bit0 = payload is compressed, bit1 = it is a v2 stream
 /// 5  reserved[3]
 /// 8  raw_len  (u32)  original payload length
 /// 12 stored_len(u32) bytes stored after this header
@@ -264,3 +278,6 @@ impl<B: Block> Card<B> {
 pub(crate) const CONTAINER_MAGIC: [u8; 4] = *b"PMC1";
 pub(crate) const CONTAINER_LEN: usize = 16;
 pub(crate) const FLAG_COMPRESSED: u8 = 1 << 0;
+/// The payload is a v2 stream (only meaningful together with
+/// [`FLAG_COMPRESSED`]). Without it a compressed payload is v1.
+pub(crate) const FLAG_CODEC_V2: u8 = 1 << 1;
