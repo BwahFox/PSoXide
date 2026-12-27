@@ -753,3 +753,148 @@ fn the_borrowed_directory_forms_equal_the_card_forms() {
     }
     assert!(unformatted && damaged && clean);
 }
+
+// ---------------------------------------------------------------------------
+// Compression: the two finders, and the in-place write a full card needs.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "compress")]
+fn fill_structured(buf: &mut [u8]) {
+    // Records shaped like a save: a kind byte, coordinates that step, a size
+    // byte that repeats. What the codec is for.
+    let mut k: u32 = 0;
+    for i in 0..buf.len() {
+        buf[i] = match i % 5 {
+            0 => 0x10 | (k % 4) as u8,
+            1 => ((k / 4) % 128) as u8,
+            2 => ((k / 512) % 64) as u8,
+            3 => 0x03,
+            _ => {
+                k = k.wrapping_add(1);
+                ((k / 7) % 4) as u8
+            }
+        };
+    }
+}
+
+#[cfg(feature = "compress")]
+fn fill_noise(buf: &mut [u8]) {
+    let mut x: u32 = 0x1234_5678;
+    for chunk in buf.chunks_mut(4) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let bytes = x.to_le_bytes();
+        for (b, v) in chunk.iter_mut().zip(bytes) {
+            *b = v;
+        }
+    }
+}
+
+#[cfg(feature = "compress")]
+#[test]
+fn chain_finder_emits_the_same_format_and_stays_close_in_ratio() {
+    use crate::compress::{compress, compress_with, decompress, Tables};
+    // Small on purpose: the linear scan is O(n × window), and this runs in a
+    // debug build. The large-payload numbers live in the project that uses it.
+    const N: usize = 4096;
+    const DST: usize = 2 * N + 4096;
+    let mut src = [0u8; N];
+    fill_structured(&mut src);
+    let mut noise_bytes = [0u8; 1024];
+    fill_noise(&mut noise_bytes);
+    let mut slow = [0u8; DST];
+    let mut fast = [0u8; DST];
+    for data in [&src[..], &noise_bytes[..]] {
+        let n_slow = compress(data, &mut slow).expect("linear scan");
+        let mut tables = Tables::new();
+        let n_fast = compress_with(data, &mut fast, &mut tables).expect("chain");
+        for (name, stored) in [("linear", &slow[..n_slow]), ("chain", &fast[..n_fast])] {
+            let mut back = [0u8; N];
+            let mut out = &mut back[..data.len()];
+            assert_eq!(
+                decompress(stored, &mut out),
+                Some(data.len()),
+                "{name} decoded length"
+            );
+            assert_eq!(&out[..data.len()], data, "{name} decoded bytes");
+        }
+        assert!(
+            n_fast <= n_slow + n_slow / 4,
+            "chain stored {n_fast} B against the scan's {n_slow} B"
+        );
+    }
+}
+
+#[cfg(feature = "compress")]
+#[test]
+fn chain_finder_handles_large_payloads() {
+    use crate::compress::{compress_with, decompress, Tables};
+    // Only the chain, so this stays fast in a debug build: 48 KiB × 16
+    // candidates rather than × 4096.
+    const N: usize = 48 * 1024;
+    let mut src = [0u8; N];
+    fill_structured(&mut src);
+    let mut dst = [0u8; N];
+    let mut tables = Tables::new();
+    let n = compress_with(&src, &mut dst, &mut tables).expect("chain");
+    let mut back = [0u8; N];
+    assert_eq!(decompress(&dst[..n], &mut back), Some(N), "decoded length");
+    assert_eq!(back, src, "decoded bytes");
+}
+
+#[cfg(feature = "compress")]
+#[test]
+fn compressed_in_place_replaces_a_world_on_a_full_card() {
+    use crate::compress::Tables;
+    const N: usize = 32 * 1024;
+    let mut card = fresh();
+    let mut world = [0u8; N];
+    fill_structured(&mut world);
+    let mut filler = [0x5au8; 40_000];
+    card.write(NAME, "WORLD", &world).expect("the world");
+    // Fill every remaining block. Each filler needs its own name: rewriting one
+    // file replaces it, freeing the blocks it held, so the card never fills.
+    let fillers = [
+        "BASLUS-99999FILL01",
+        "BASLUS-99999FILL02",
+        "BASLUS-99999FILL03",
+        "BASLUS-99999FILL04",
+        "BASLUS-99999FILL05",
+        "BASLUS-99999FILL06",
+        "BASLUS-99999FILL07",
+        "BASLUS-99999FILL08",
+        "BASLUS-99999FILL09",
+        "BASLUS-99999FILL10",
+        "BASLUS-99999FILL11",
+        "BASLUS-99999FILL12",
+        "BASLUS-99999FILL13",
+        "BASLUS-99999FILL14",
+        "BASLUS-99999FILL15",
+    ];
+    let mut k = 0;
+    while card.free_blocks().unwrap() > 0 && k < fillers.len() {
+        let free = card.free_blocks().unwrap();
+        let len = (free * FRAMES_PER_BLOCK * FRAME_SIZE).min(filler.len());
+        if card.write(fillers[k], "FILLER", &filler[..len]).is_err() {
+            break;
+        }
+        k += 1;
+    }
+    assert_eq!(card.free_blocks().unwrap(), 0, "the card must be full");
+
+    let mut scratch = [0u8; N];
+    // The copy-first write cannot fit a compressed replacement either.
+    assert!(
+        card.write_compressed(NAME, "WORLD", &world, &mut scratch).is_err(),
+        "copy-first compression on a full card must fail"
+    );
+    // The in-place one reuses the world's own blocks and succeeds.
+    let mut tables = Tables::new();
+    card.write_compressed_in_place_with(NAME, "WORLD", &world, &mut scratch, &mut tables)
+        .expect("in-place compressed re-save on a full card");
+
+    let mut back = [0u8; N];
+    assert_eq!(card.read(NAME, &mut back).unwrap(), N, "payload length");
+    assert_eq!(back, world, "payload bytes");
+}

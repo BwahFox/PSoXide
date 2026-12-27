@@ -805,6 +805,71 @@ impl<B: Block> Card<B> {
         }
     }
 
+    /// [`Card::write_compressed`] with the caller's [`Tables`], so the write uses
+    /// the hash-chain finder instead of the linear scan. On a save large enough
+    /// to matter the scan freezes a 33 MHz R3000 for over a minute; this one is
+    /// two orders of magnitude cheaper and produces the same container format.
+    ///
+    /// Keep the tables: they are 16 KiB, and refilling them per save is wasted
+    /// work, but they must not be shared between concurrent encodes.
+    ///
+    /// [`Tables`]: crate::compress::Tables
+    #[cfg(feature = "compress")]
+    pub fn write_compressed_with(
+        &mut self,
+        name: &str,
+        title: &str,
+        data: &[u8],
+        scratch: &mut [u8],
+        tables: &mut crate::compress::Tables,
+    ) -> Result<()> {
+        match crate::compress::compress_with(data, scratch, tables) {
+            Some(clen) if clen < data.len() => {
+                self.write_inner(name, title, &scratch[..clen], true, data.len() as u32, None)
+            }
+            _ => self.write_inner(name, title, data, false, data.len() as u32, None),
+        }
+    }
+
+    /// Compressed replacement in place: [`Card::write_in_place`]'s block reuse
+    /// with a compressed payload. A world that already fills the card still
+    /// saves, because the file's own blocks are reused instead of a second copy
+    /// being allocated first -- which is the case compression is for, since the
+    /// compressed form is normally far smaller than the copy it replaces.
+    #[cfg(feature = "compress")]
+    pub fn write_compressed_in_place(
+        &mut self,
+        name: &str,
+        title: &str,
+        data: &[u8],
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        match crate::compress::compress(data, scratch) {
+            Some(clen) if clen < data.len() => {
+                self.write_in_place_inner(name, title, &scratch[..clen], true, data.len() as u32, None)
+            }
+            _ => self.write_in_place_inner(name, title, data, false, data.len() as u32, None),
+        }
+    }
+
+    /// [`Card::write_compressed_in_place`] with the hash-chain finder.
+    #[cfg(feature = "compress")]
+    pub fn write_compressed_in_place_with(
+        &mut self,
+        name: &str,
+        title: &str,
+        data: &[u8],
+        scratch: &mut [u8],
+        tables: &mut crate::compress::Tables,
+    ) -> Result<()> {
+        match crate::compress::compress_with(data, scratch, tables) {
+            Some(clen) if clen < data.len() => {
+                self.write_in_place_inner(name, title, &scratch[..clen], true, data.len() as u32, None)
+            }
+            _ => self.write_in_place_inner(name, title, data, false, data.len() as u32, None),
+        }
+    }
+
     fn write_inner(
         &mut self,
         name: &str,
